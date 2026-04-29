@@ -1,132 +1,75 @@
-"""
-Anomaly detection on clinic scheduling data using Isolation Forest.
-
-Feature engineering:
-  - Raw numeric features scaled to unit variance
-  - day_of_week one-hot encoded (captures weekday patterns)
-  - Per-clinic daily stats aggregated as context features
-
-The model is trained unsupervised (ground-truth labels are withheld during
-training and used only for evaluation).
-
-Outputs:
-  - data/appointments_scored.csv  — original data + anomaly_score + predicted_label
-  - Console report: precision, recall, F1 vs ground truth
-"""
-
 import pandas as pd
-import numpy as np
 from pathlib import Path
 from sklearn.ensemble import IsolationForest
-from sklearn.preprocessing import StandardScaler
-from sklearn.metrics import classification_report, roc_auc_score
 
-DATA_PATH = Path(__file__).parent.parent / "data" / "appointments.csv"
-OUTPUT_PATH = Path(__file__).parent.parent / "data" / "appointments_scored.csv"
-
-FEATURES = [
-    "duration_min",
-    "wait_time_min",
-    "appointment_hour",
-    "daily_volume",
-    "no_show",
-    "cancelled",
-    "cancellation_lead_hrs",
-]
+DATA_PATH   = Path(__file__).parent.parent / "data" / "appointments.csv"
+OUTPUT_PATH = Path(__file__).parent.parent / "results" / "anomalies.csv"
 
 
 def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
-    """Add derived features and encode categoricals."""
     df = df.copy()
+    df["appt_hour"]  = df["appointment_time"].str[:2].astype(int)
+    df["day_of_week"] = pd.to_datetime(df["appointment_date"]).dt.dayofweek
 
-    # daily no-show rate per clinic
-    daily_ns = (
-        df.groupby(["clinic_id", "date"])["no_show"]
-        .transform("mean")
-        .rename("daily_noshowrate")
-    )
-    df["daily_noshowrate"] = daily_ns
+    # how many appointments each patient has in the whole dataset
+    df["patient_appt_count"] = df.groupby("patient_id")["appointment_id"].transform("count")
 
-    # daily cancellation rate per clinic
-    daily_cr = (
-        df.groupby(["clinic_id", "date"])["cancelled"]
-        .transform("mean")
-        .rename("daily_cancelrate")
-    )
-    df["daily_cancelrate"] = daily_cr
-
-    # is the appointment outside core hours (08-17)?
-    df["outside_core_hours"] = (
-        (df["appointment_hour"] < 8.0) | (df["appointment_hour"] > 17.0)
-    ).astype(int)
-
-    # duration bucket: flag very short (<5 min) appointments
-    df["is_short_duration"] = (df["duration_min"] < 5).astype(int)
-
-    # day-of-week one-hot (drop Mon as reference)
-    dow_dummies = pd.get_dummies(df["day_of_week"], prefix="dow", drop_first=True)
-    df = pd.concat([df, dow_dummies], axis=1)
+    # how many appointments each consultant carries on each day
+    df["consultant_day_load"] = df.groupby(
+        ["consultant_id", "appointment_date"]
+    )["appointment_id"].transform("count")
 
     return df
 
 
-def build_feature_matrix(df: pd.DataFrame) -> np.ndarray:
-    extra = ["daily_noshowrate", "daily_cancelrate", "outside_core_hours", "is_short_duration"]
-    dow_cols = [c for c in df.columns if c.startswith("dow_")]
-    all_features = FEATURES + extra + dow_cols
-    return df[all_features].values, all_features
+FEATURES = [
+    "appt_hour",
+    "day_of_week",
+    "duration_minutes",
+    "booking_lead_days",
+    "patient_appt_count",
+    "consultant_day_load",
+]
 
 
-def detect(contamination: float = 0.05, random_state: int = 42) -> pd.DataFrame:
-    df = pd.read_csv(DATA_PATH, parse_dates=["date"])
+def detect() -> None:
+    df = pd.read_csv(DATA_PATH)
     print(f"Loaded {len(df):,} appointments")
 
     df = engineer_features(df)
-    X, feature_names = build_feature_matrix(df)
 
-    scaler = StandardScaler()
-    X_scaled = scaler.fit_transform(X)
+    model = IsolationForest(contamination=0.02, random_state=42)
+    model.fit(df[FEATURES])
 
-    model = IsolationForest(
-        n_estimators=200,
-        contamination=contamination,
-        max_samples="auto",
-        random_state=random_state,
-        n_jobs=-1,
+    # score_samples: more negative = more anomalous; flip so higher = more anomalous
+    df["anomaly_score"] = -model.score_samples(df[FEATURES])
+    df["flagged"]       = (model.predict(df[FEATURES]) == -1).astype(int)
+
+    flagged = df[df["flagged"] == 1].sort_values("anomaly_score", ascending=False)
+
+    OUTPUT_PATH.parent.mkdir(exist_ok=True)
+    flagged.to_csv(OUTPUT_PATH, index=False)
+
+    # ── Summary ───────────────────────────────────────────────────────────────
+    print(f"\nFlagged {len(flagged):,} anomalies ({len(flagged)/len(df)*100:.1f} % of total)\n")
+
+    print("By clinic:")
+    print(
+        flagged["clinic_code"]
+        .value_counts()
+        .rename("flagged")
+        .to_frame()
+        .assign(pct=lambda x: (x["flagged"] / len(flagged) * 100).round(1))
+        .to_string()
     )
-    model.fit(X_scaled)
 
-    # score_samples returns negative mean depth — higher (less negative) = more anomalous
-    raw_scores = model.score_samples(X_scaled)
-    # normalise to [0, 1] where 1 = most anomalous
-    anomaly_score = 1 - (raw_scores - raw_scores.min()) / (raw_scores.max() - raw_scores.min())
+    print("\nTop 5 most anomalous appointments:")
+    cols = ["appointment_id", "patient_id", "clinic_code", "consultant_id",
+            "appointment_date", "appointment_time", "duration_minutes",
+            "consultant_day_load", "anomaly_score"]
+    print(flagged[cols].head(5).to_string(index=False))
 
-    predictions = model.predict(X_scaled)  # -1 = anomaly, 1 = normal
-    predicted_label = (predictions == -1).astype(int)
-
-    df["anomaly_score"] = anomaly_score.round(4)
-    df["predicted_anomaly"] = predicted_label
-
-    # ── Evaluation against ground truth ──────────────────────────────────────
-    y_true = df["is_anomaly"].values
-    print("\n── Evaluation vs. ground-truth labels ──")
-    print(classification_report(y_true, predicted_label, target_names=["normal", "anomaly"]))
-    try:
-        auc = roc_auc_score(y_true, anomaly_score)
-        print(f"ROC-AUC: {auc:.4f}")
-    except Exception:
-        pass
-
-    # anomaly breakdown by type
-    print("\n── Anomaly type recall ──")
-    for atype in df.loc[df["is_anomaly"] == 1, "anomaly_type"].unique():
-        mask = df["anomaly_type"] == atype
-        recall = df.loc[mask, "predicted_anomaly"].mean()
-        print(f"  {atype:<22} recall = {recall:.0%}  (n={mask.sum()})")
-
-    df.to_csv(OUTPUT_PATH, index=False)
-    print(f"\nScored data saved to {OUTPUT_PATH}")
-    return df
+    print(f"\nFlagged appointments saved -> {OUTPUT_PATH}")
 
 
 if __name__ == "__main__":

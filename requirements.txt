@@ -1,5 +1,4 @@
-numpy>=1.26
-pandas>=2.2
-scikit-learn>=1.4
-matplotlib>=3.8
-seaborn>=0.13
+pandas==3.0.2
+numpy==2.4.4
+scikit-learn==1.8.0
+matplotlib==3.10.9
